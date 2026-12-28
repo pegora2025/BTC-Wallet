@@ -1,0 +1,107 @@
+// CargoKit compatibility shim for bdk_flutter 0.31.3 + modern Flutter/Gradle.
+//
+// Applied from android/app/build.gradle.kts. Fixes two upstream breakages:
+//   1) CargoKit detects the Flutter Gradle plugin by exact class name
+//      `plugin.class.name == "FlutterPlugin"`, which only matched the pre-3.16
+//      Groovy plugin class in the default package. Modern Flutter loads
+//      io.flutter.gradle.FlutterPlugin, so detection fails and CargoKit is
+//      skipped - the Rust engine (libbdk_flutter.so) is never compiled.
+//   2) Gradle 9 removed Project.exec(), which CargoKit's build task calls.
+//      Gradle 9 (required by AGP 9.0.1) removed it; this shim restores an
+//      equivalent Project.exec for projects missing it (implemented over
+//      java.lang.ProcessBuilder with identical semantics for CargoKit's usage).
+//
+// Upstream cargokit runs unmodified from the pub cache after this shim.
+
+import org.gradle.api.Plugin
+import org.gradle.api.Project
+
+// CargoKit compat exec spec - mirrors the subset of Gradle's ExecSpec that
+// CargoKit uses (executable + args + environment).
+class CargokitExecSpec {
+    String executable
+    List args = []
+    Map environment = [:]
+    Object workingDir
+
+    void executable(Object e) { executable = e.toString() }
+
+    void args(Object... a) { args.addAll(a.toList()) }
+
+    void environment(String k, Object v) { environment[k.toString()] = v?.toString() ?: '' }
+
+    void environment(Map m) { m.each { k, v -> environment[k.toString()] = v?.toString() ?: '' } }
+}
+
+// 1) CargoKit FlutterPlugin detection shim
+//    CargoKit detects the Flutter Gradle plugin by exact class name
+//    `plugin.class.name == "FlutterPlugin"`, which only matched the pre-3.16
+//    Groovy plugin class in the default package. Modern Flutter's plugin class
+//    is `io.flutter.gradle.FlutterPlugin`, so detection fails.
+//    We register an inert plugin whose class name is exactly "FlutterPlugin"
+//    (default package) on :app. CargoKit's detection then succeeds.
+//    getTargetPlatforms() mirrors FlutterPluginUtils.getTargetPlatforms:
+//    reads the `target-platform` Gradle property when present, otherwise
+//    FlutterPluginConstants.DEFAULT_PLATFORMS (android-arm, android-arm64,
+//    android-x64).
+class FlutterPlugin implements Plugin<Project> {
+    Project project
+
+    @Override
+    void apply(Project target) {
+        project = target
+    }
+
+    List<String> getTargetPlatforms() {
+        if (project.hasProperty("target-platform")) {
+            def platformsString = project.property("target-platform") as String
+            def platforms = platformsString.split(",").collect { it.trim() }.findAll { !it.isEmpty() }
+            if (!platforms.isEmpty()) {
+                return platforms
+            }
+        }
+        return ["android-arm", "android-arm64", "android-x64"]
+    }
+}
+
+// Idempotent guard: on legacy Flutter (default-package Groovy plugin) or a
+// future fixed CargoKit, a real "FlutterPlugin" instance exists and the shim
+// stays inert. On modern Flutter (io.flutter.gradle.FlutterPlugin) or
+// a fixed CargoKit, a real "FlutterPlugin" instance exists and the shim
+// stays inert.
+if (project.plugins.toList().findAll { it.class.name == "FlutterPlugin" }.isEmpty()) {
+    apply plugin: FlutterPlugin
+}
+
+// 2) Gradle 9 Project.exec shim
+//    Gradle 9 removed Project.exec(). CargoKit's CargoKitBuildTask calls
+//    project.exec(...) to run run_build_tool.cmd. We restore an equivalent
+//    Project.exec for projects that no longer have one (implemented over
+//    ProcessBuilder with CargoKit-identical semantics).
+//    Scoped to projects missing the method; skipped on Gradle versions that
+//    still provide exec.
+//    NOTE: the condition must be "method is MISSING" (respondsTo is empty).
+//    Gradle 9.1 removed Project.exec(Closure), so respondsTo returns an empty
+//    list and the shim has to install the replacement. An inverted condition
+//    makes the shim a no-op exactly on the Gradle version that needs it.
+gradle.allprojects { Project proj ->
+    if (proj.metaClass.respondsTo(proj, "exec", Closure).isEmpty()) {
+        proj.metaClass.exec = { Closure config ->
+            def spec = new CargokitExecSpec()
+            config.delegate = spec
+            config()
+            def self = delegate as Project
+            def cmd = [spec.executable] + spec.args.collect { it.toString() }
+            def pb = new ProcessBuilder(cmd)
+            pb.environment().putAll(spec.environment)
+            pb.directory(new File(spec.workingDir?.toString() ?: self.projectDir.path))
+            pb.inheritIO()
+            def proc = pb.start()
+            def code = proc.waitFor()
+            if (code != 0) {
+                throw new GradleException(
+                    "exec failed (exit code ${code}): ${cmd.join(' ')}")
+            }
+        }
+    }
+}
